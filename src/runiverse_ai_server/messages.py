@@ -184,12 +184,22 @@ def invalid_message(invalid: InvalidMessage, inference_id: str, *, photo_ids: li
                     _failure_result(photo_ids, INVALID_MESSAGE, invalid.reason))
 
 
-def kafka_key(message: CompletionMessage) -> bytes | None:
-    """완료 메시지 키 = str(record_card_id). 없으면 키 없이 발행."""
+def outbox_key(message: CompletionMessage) -> str | None:
+    """완료 메시지 Kafka 키 = str(record_card_id) (outbox aggregate_id). 없으면 키 없이 발행."""
     record_card_id = message["record_card_id"]
-    return None if record_card_id is None else str(record_card_id).encode("utf-8")
+    return None if record_card_id is None else str(record_card_id)
 
 
-def kafka_headers(message: CompletionMessage) -> list[tuple[str, bytes]]:
-    """백엔드 중복 처리용 헤더 id = 본문 inference_id 값."""
-    return [("id", str(message["inference_id"]).encode("utf-8"))]
+def outbox_payload(message: CompletionMessage) -> str:
+    """완료 메시지 본문. Debezium EventRouter가 이 문자열을 그대로 값으로 보낸다 (헤더 id = outbox_event_id)."""
+    return json.dumps(message, ensure_ascii=False)
+
+
+def event_id(header: bytes | None) -> str | None:
+    """요청 헤더 id (백엔드 outbox_event_id). UUID 문자열이 아니면 None."""
+    if header is None:
+        return None
+    try:
+        return _uuid_text(header.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None

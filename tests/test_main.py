@@ -21,15 +21,11 @@ def env(monkeypatch, tmp_path):
 
 class Recorder:
     def __init__(self):
-        self.consumers, self.producers, self.db_connections, self.clients = [], [], [], []
+        self.consumers, self.db_connections, self.clients = [], [], []
 
     def consumer(self, config):
         self.consumers.append(config)
         return type("C", (), {"subscribe": lambda self, topics: setattr(self, "topics", topics)})()
-
-    def producer(self, config):
-        self.producers.append(config)
-        return object()
 
     def db_connect(self, settings):
         conn = object()
@@ -45,16 +41,17 @@ def test_build_server_wires_adapters(env):
     rec = Recorder()
 
     server = main_module.build_server(load_settings(), consumer_factory=rec.consumer,
-                                      producer_factory=rec.producer, db_connect=rec.db_connect,
+                                      db_connect=rec.db_connect,
                                       aws_client=rec.client)
 
     [consumer_config] = rec.consumers
     assert consumer_config["group.id"] == "dev.runiverse-ai.record-card-music"
     assert consumer_config["enable.auto.commit"] is False
-    assert len(rec.producers) == 1  # 두 워커가 같이 쓴다
     assert len(rec.db_connections) == 2  # 워커마다 DB 연결 1개
     assert server.request_flow.repo.conn is not server.completion_flow.repo.conn
-    assert server.request_flow.publisher is server.completion_flow.publisher
+    # 완료는 outbox → Debezium이 발행한다 (프로듀서 없음). outbox 행의 토픽
+    assert server.request_flow.repo.completion_topic == "dev.record-card.music.generated"
+    assert server.completion_flow.repo.completion_topic == "dev.record-card.music.generated"
 
     services = dict(rec.clients)
     assert set(services) == {"s3", "sagemaker-runtime"}
@@ -65,7 +62,6 @@ def test_build_server_wires_adapters(env):
     assert server.request_flow.store.bucket == "bucket-test"
     assert server.completion_flow.response_deadline_seconds == 900 + 21600
     assert server.completion_interval == 10
-    assert server.publisher.topic == "dev.record-card.music.generated"
     assert server.request_source.consumer.topics == ["dev.record-card.music.requested"]
 
 

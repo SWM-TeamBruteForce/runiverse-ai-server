@@ -1,18 +1,14 @@
-"""Kafka 어댑터: 접속 설정, 발행 확인, 수동 커밋. 실제 브로커 없이 confluent 객체를 흉내 낸다."""
+"""Kafka 어댑터: 접속 설정, 요청 헤더 id, 수동 커밋. 실제 브로커 없이 confluent 객체를 흉내 낸다.
 
-import json
+완료 발행은 outbox → Debezium 몫이라 프로듀서가 없다."""
 
 import pytest
 
-from test_messages import CARD, USER
-from runiverse_ai_server.adapters.kafka import (
-    KafkaPublisher,
-    KafkaRequestSource,
-    consumer_config,
-    producer_config,
-)
+from runiverse_ai_server.adapters.kafka import KafkaRequestSource, consumer_config
 from runiverse_ai_server.config import KafkaSettings
-from runiverse_ai_server.ports import KafkaRecord, PublishError
+from runiverse_ai_server.ports import KafkaRecord
+
+EVENT = "99999999-9999-4999-8999-999999999999"
 
 
 @pytest.fixture
@@ -38,78 +34,17 @@ def test_consumer_config_matches_backend_example_and_commits_manually(settings):
     assert config["auto.offset.reset"] == "earliest"
 
 
-def test_producer_waits_for_all_replicas(settings):
-    config = producer_config(settings)
-
-    assert (config["acks"], config["enable.idempotence"]) == ("all", True)
-    assert "group.id" not in config
-
-
-# ── 발행 ──────────────────────────────────────────────
-
-
-class FakeProducer:
-    def __init__(self, error=None, remaining=0):
-        self.produced = []
-        self.error = error
-        self.remaining = remaining
-
-    def produce(self, topic, value, key, headers, on_delivery):
-        self.produced.append((topic, key, value))
-        self.headers = headers
-        self._callback = on_delivery
-
-    def flush(self, timeout):
-        if not self.remaining:
-            self._callback(self.error, None)
-        return self.remaining
-
-
-def test_publish_sends_json_with_card_key():
-    producer = FakeProducer()
-    message = {"inference_id": "x", "record_card_id": CARD, "status": "FAILED", "invoke": {"message": "한글"}}
-
-    KafkaPublisher(producer, "dev.record-card.music.generated").publish(message)
-
-    [(topic, key, value)] = producer.produced
-    assert (topic, key) == ("dev.record-card.music.generated", CARD.encode())
-    assert json.loads(value.decode("utf-8")) == message
-    assert "한글".encode() in value  # \uXXXX로 바꾸지 않는다
-
-
-def test_publish_puts_inference_id_header():
-    producer = FakeProducer()
-
-    KafkaPublisher(producer, "t").publish({"inference_id": "iid-1", "record_card_id": CARD})
-
-    assert producer.headers == [("id", b"iid-1")]
-
-
-def test_publish_without_card_id_has_no_key():
-    producer = FakeProducer()
-
-    KafkaPublisher(producer, "t").publish({"inference_id": "x", "record_card_id": None})
-
-    assert producer.produced[0][1] is None
-
-
-def test_publish_delivery_error_raises():
-    with pytest.raises(PublishError):
-        KafkaPublisher(FakeProducer(error="broker down"), "t").publish({"inference_id": "x", "record_card_id": CARD})
-
-
-def test_publish_timeout_raises():
-    with pytest.raises(PublishError, match="확인"):
-        KafkaPublisher(FakeProducer(remaining=1), "t").publish({"inference_id": "x", "record_card_id": CARD})
-
-
 # ── 소비·커밋 ──────────────────────────────────────────
 
 
 class FakeMessage:
-    def __init__(self, offset=5, error=None):
+    def __init__(self, offset=5, error=None, headers=None):
         self._offset = offset
         self._error = error
+        self._headers = headers
+
+    def headers(self):
+        return self._headers
 
     def error(self):
         return self._error
@@ -143,15 +78,22 @@ class FakeConsumer:
         self.commits.append(([(tp.topic, tp.partition, tp.offset) for tp in offsets], asynchronous))
 
 
-def test_source_subscribes_and_returns_record():
-    consumer = FakeConsumer([FakeMessage()])
+def test_source_subscribes_and_returns_record_with_header_id():
+    consumer = FakeConsumer([FakeMessage(headers=[("other", b"x"), ("id", EVENT.encode())])])
     source = KafkaRequestSource(consumer, "dev.record-card.music.requested")
 
     record = source.poll(1.0)
 
     assert consumer.subscribed == ["dev.record-card.music.requested"]
     assert record == KafkaRecord(topic="dev.record-card.music.requested", partition=2, offset=5,
-                                 value=b'{"user_id": USER}')
+                                 value=b'{"user_id": USER}', event_id=EVENT)
+
+
+@pytest.mark.parametrize("headers", [None, [], [("id", b"not-a-uuid")]])
+def test_source_event_id_none_without_uuid_header(headers):
+    record = KafkaRequestSource(FakeConsumer([FakeMessage(headers=headers)]), "t").poll(1.0)
+
+    assert record.event_id is None
 
 
 def test_source_returns_none_when_idle():
@@ -180,13 +122,3 @@ def test_source_close_leaves_group():
     KafkaRequestSource(consumer, "t").close()
 
     assert consumer.closed
-
-
-def test_publisher_close_flushes_pending():
-    producer = FakeProducer()
-    flushed = []
-    producer.flush = lambda timeout: flushed.append(timeout) or 0
-
-    KafkaPublisher(producer, "t").close()
-
-    assert flushed == [30]

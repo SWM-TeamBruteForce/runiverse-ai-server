@@ -13,6 +13,7 @@ class KafkaRecord:
     partition: int
     offset: int
     value: bytes
+    event_id: str | None = None  # 헤더 id (백엔드 outbox_event_id). inbox 키
 
 
 @dataclass(frozen=True)
@@ -72,8 +73,8 @@ class DuplicateOffsetError(Exception):
     """같은 (topic, partition, offset) 행이 이미 있다."""
 
 
-class PublishError(Exception):
-    """완료 메시지 발행 확인 실패."""
+class DuplicateEventError(Exception):
+    """같은 요청 이벤트(헤더 id)를 이미 받았다."""
 
 
 class ObjectStore(Protocol):
@@ -89,12 +90,13 @@ class AsyncInvoker(Protocol):
         """202면 Invocation, 아니면 InvokeError. 재시도하지 않는다."""
 
 
-class Publisher(Protocol):
-    def publish(self, message: dict[str, Any]) -> None:
-        """브로커 저장 확인까지 기다린다. 실패하면 PublishError."""
-
-
 class InferenceRepository(Protocol):
+    """완료 메시지는 직접 발행하지 않고 상태 변경과 같은 트랜잭션에서 outbox_events에 쓴다 → Debezium이 발행.
+    outbox_event_id = inference_id (완료는 inference당 1건) → 같은 완료를 다시 쓰면 아무것도 하지 않는다."""
+
+    def find_by_event(self, event_id: str) -> str | None:
+        """이 요청 이벤트로 만든 inference_id. 받은 적이 없으면 None."""
+
     def find_by_offset(self, topic: str, partition: int, offset: int) -> InferenceRecord | None: ...
 
     def get(self, inference_id: str) -> InferenceRecord | None: ...
@@ -106,8 +108,11 @@ class InferenceRepository(Protocol):
         """완료 발행 전인 행: INVOKING·INVOKED, 그리고 완료 저장 후 발행 못 한 SUCCEEDED·FAILED(INFERENCE).
         요청 흐름이 맡는 RECEIVED·UPLOADED·FAILED(INVOKE)는 제외. 오래된 호출부터."""
 
-    def insert_received(self, record: InferenceRecord, input_json: bytes) -> None:
-        """같은 offset이 있으면 DuplicateOffsetError."""
+    def insert_received(self, record: InferenceRecord, input_json: bytes, event_id: str) -> None:
+        """inbox 기록과 요청 행을 한 트랜잭션으로. 같은 이벤트면 DuplicateEventError, 같은 offset이면 DuplicateOffsetError."""
+
+    def record_invalid(self, event_id: str | None, record: KafkaRecord, message: dict[str, Any]) -> None:
+        """요청 메시지 오류: inbox 기록(event_id가 있으면)과 실패 완료를 한 트랜잭션으로. 요청 행은 없다."""
 
     def mark_uploaded(self, inference_id: str) -> None: ...
 
@@ -117,10 +122,13 @@ class InferenceRepository(Protocol):
     def mark_invoked(self, inference_id: str, invocation: Invocation) -> None:
         """INVOKING일 때만 INVOKED로. 완료가 먼저 기록됐으면 되돌리지 않는다."""
 
-    def mark_invoke_failed(self, inference_id: str, error: UploadError | InvokeError) -> None: ...
+    def mark_invoke_failed(self, inference_id: str, error: UploadError | InvokeError,
+                           message: dict[str, Any]) -> None:
+        """호출 실패 기록과 실패 완료를 한 트랜잭션으로."""
 
     def mark_completed(self, inference_id: str, status: str, result_json: str | None,
-                       error_code: str | None, error_message: str | None) -> None: ...
+                       error_code: str | None, error_message: str | None, message: dict[str, Any]) -> None:
+        """결과 기록과 완료를 한 트랜잭션으로."""
 
-    def mark_published(self, inference_id: str) -> None:
-        """이미 있으면 처음 시각을 유지한다."""
+    def enqueue(self, inference_id: str, message: dict[str, Any]) -> None:
+        """완료만 outbox에 쓴다 (outbox 전에 발행하지 못한 행). published_at은 처음 시각을 유지한다."""

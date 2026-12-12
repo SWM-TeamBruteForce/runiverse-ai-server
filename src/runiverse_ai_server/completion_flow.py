@@ -1,9 +1,9 @@
-"""흐름 ②: 발행 전 요청 1건의 S3 결과/실패 파일 확인 → DB 저장 → Kafka 발행 (설계 4.2).
+"""흐름 ②: 발행 전 요청 1건의 S3 결과/실패 파일 확인 → 결과와 완료를 한 트랜잭션으로 저장 (설계 4.2).
 
 2026-11-16: SNS·SQS 대신 202 응답의 결과 위치를 주기적으로 확인한다.
 - OutputLocation 있음 → 성공 / FailureLocation 있음 → 실패 / 둘 다 없음 → 기다림
 - 제한 시간(SageMaker가 요청을 포기하는 시점)까지 둘 다 없음 → INFERENCE_FAILED (응답 없음)
-- 발행 실패 → 예외. published_at이 비어 있으니 다음 확인 때 다시 발행한다 (추론 재실행 아님)
+- 완료는 outbox_events에 쓰고 Debezium이 발행한다. DB 실패 → 예외, 아무것도 남지 않으니 다음 확인 때 다시 (추론 재실행 아님)
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from typing import Callable
 
 from . import messages
 from .log import log_event
-from .ports import InferenceRecord, InferenceRepository, ObjectStore, Publisher
+from .ports import InferenceRecord, InferenceRepository, ObjectStore
 
 STAGE = "completion"
 PENDING_LIMIT = 100
@@ -36,10 +36,9 @@ def _utc_now() -> datetime:
 
 
 class CompletionFlow:
-    def __init__(self, *, store: ObjectStore, publisher: Publisher, repo: InferenceRepository,
+    def __init__(self, *, store: ObjectStore, repo: InferenceRepository,
                  response_deadline_seconds: int, clock: Callable[[], datetime] = _utc_now):
         self.store = store
-        self.publisher = publisher
         self.repo = repo
         self.response_deadline_seconds = response_deadline_seconds
         self.clock = clock
@@ -52,7 +51,7 @@ class CompletionFlow:
         return messages.photo_image_ids(self.repo.get_input_json(row.inference_id))
 
     def check(self, row: InferenceRecord) -> bool:
-        """발행했으면 True, 아직 결과가 없으면 False."""
+        """완료를 outbox에 썼으면 True, 아직 결과가 없으면 False."""
         if row.published_at is not None:
             return False
         ids = {"inference_id": row.inference_id, "record_card_id": row.record_card_id}
@@ -85,10 +84,6 @@ class CompletionFlow:
 
         error = (message["result"] or {}).get("error")
         self.repo.mark_completed(row.inference_id, message["status"], _json_or_none(body),
-                                 error and error["code"], error and error["message"])
+                                 error and error["code"], error and error["message"], message)
         log_event(STAGE, "completed", status=message["status"], error_code=error and error["code"], **ids)
-
-        self.publisher.publish(message)
-        self.repo.mark_published(row.inference_id)
-        log_event(STAGE, "published", status=message["status"], **ids)
         return True

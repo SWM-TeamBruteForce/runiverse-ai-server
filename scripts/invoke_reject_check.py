@@ -16,6 +16,7 @@ import io
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))  # 점검용 Fake 재사용
@@ -31,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     import boto3
     from botocore.exceptions import ClientError
 
-    from fakes import FakePublisher, FakeRepository
+    from fakes import FakeRepository
     from runiverse_ai_server.adapters.s3 import S3ObjectStore
     from runiverse_ai_server.adapters.sagemaker import SageMakerInvoker, sagemaker_runtime_config
     from runiverse_ai_server.ports import KafkaRecord
@@ -51,25 +52,26 @@ def main(argv: list[str] | None = None) -> int:
             raise
     print(f"엔드포인트 {env['ENDPOINT_NAME']}: 없음 확인 → 호출 거부 기대")
 
-    repo, publisher = FakeRepository(), FakePublisher()
+    repo = FakeRepository()
     flow = RequestFlow(
         store=S3ObjectStore(session.client("s3"), env["AI_BUCKET_NAME"]),
         invoker=SageMakerInvoker(session.client("sagemaker-runtime", config=sagemaker_runtime_config()),
                                  env["ENDPOINT_NAME"], invocation_timeout_seconds=900, request_ttl_seconds=21600),
-        publisher=publisher, repo=repo, input_prefix=env["INPUT_PREFIX"], endpoint_name=env["ENDPOINT_NAME"],
+        repo=repo, input_prefix=env["INPUT_PREFIX"], endpoint_name=env["ENDPOINT_NAME"],
     )
     body = (SAMPLES_DIR / f"{args.sample}.json").read_bytes()
     with contextlib.redirect_stdout(io.StringIO()):  # 단계 로그(JSON)는 숨긴다
-        flow.handle(KafkaRecord(topic="local-check", partition=0, offset=0, value=body))
+        flow.handle(KafkaRecord(topic="local-check", partition=0, offset=0, value=body,
+                                event_id=str(uuid.uuid4())))
 
     for row in repo.rows.values():  # 요청 메시지 오류면 DB 행이 없다
         print(f"업로드 s3://{env['AI_BUCKET_NAME']}/{row.input_s3_key}")
         print(f"DB(Fake) 상태 {row.status} · failed_stage {row.failed_stage} · "
               f"published_at {row.published_at is not None}")
-    print("\n── 완료 메시지 (발행하지 않음) ──")
-    for message in publisher.messages:
+    print("\n── 완료 메시지 (Fake outbox, 발행하지 않음) ──")
+    for message in repo.outbox:
         print(json.dumps(message, indent=2, ensure_ascii=False))
-    ok = len(publisher.messages) == 1 and publisher.messages[0]["failed_stage"] == "INVOKE"
+    ok = len(repo.outbox) == 1 and repo.outbox[0]["failed_stage"] == "INVOKE"
     print("\n✅ 호출 거부 → INVOKE 실패 메시지" if ok else "\n❌ 기대와 다름")
     return 0 if ok else 1
 

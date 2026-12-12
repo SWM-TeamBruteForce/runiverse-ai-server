@@ -14,10 +14,12 @@ from runiverse_ai_server.messages import (
     inference_failed,
     input_key,
     invalid_message,
+    event_id,
     invalid_message_id,
     invoke_failed,
-    kafka_key,
     no_response,
+    outbox_key,
+    outbox_payload,
     parse_request,
     photo_image_ids,
     succeeded,
@@ -294,15 +296,29 @@ def test_photo_image_ids_unreadable_is_empty(body):
     assert photo_image_ids(body) == []
 
 
-# ── Kafka 키 ──────────────────────────────────────────────
+# ── outbox 키·본문, 요청 헤더 id ─────────────────────────────
 
 
-def test_kafka_key_is_card_id_string():
-    assert kafka_key(invoke_failed(IID, CARD, None, "x", "y", photo_ids=[])) == CARD.encode()
+def test_outbox_key_is_card_id_string():
+    assert outbox_key(invoke_failed(IID, CARD, None, "x", "y", photo_ids=[])) == CARD
 
 
-def test_kafka_key_none_without_card_id():
-    assert kafka_key(invalid_message(InvalidMessage(record_card_id=None, reason="JSON이 아닙니다"), IID, photo_ids=[])) is None
+def test_outbox_key_none_without_card_id():
+    assert outbox_key(invalid_message(InvalidMessage(record_card_id=None, reason="JSON이 아닙니다"), IID, photo_ids=[])) is None
+
+
+def test_outbox_payload_is_message_json_keeping_korean():
+    message = invoke_failed(IID, CARD, None, "x", "한글 메시지", photo_ids=[])
+
+    assert json.loads(outbox_payload(message)) == message
+    assert "한글 메시지" in outbox_payload(message)
+
+
+def test_event_id_accepts_only_uuid_text():
+    assert event_id(IID.encode()) == IID
+    assert event_id(None) is None
+    assert event_id(b"not-a-uuid") is None
+    assert event_id(b"\xff\xfe") is None
 
 
 def test_invalid_message_id_is_uuid_fixed_per_kafka_message():
