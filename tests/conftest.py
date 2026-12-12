@@ -33,7 +33,7 @@ def db_connect():
 def db_conn(db_connect):
     conn = db_connect()
     with conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS inference_request, schema_migrations, t_ok, t_bad")
+        cur.execute("DROP TABLE IF EXISTS inference_request, inbox_events, outbox_events, schema_migrations, t_ok, t_bad")
     yield conn
     if conn.open:  # 테스트가 이미 닫았을 수 있다
         conn.close()
