@@ -58,22 +58,14 @@ class CompletionFlow:
         return True
 
 
-class Publisher:
-    def __init__(self):
-        self.flushed = False
-
-    def close(self):
-        self.flushed = True
-
-
 def rec(offset):
     return KafkaRecord(topic="t", partition=0, offset=offset, value=b"{}")
 
 
 def make(request_flow=None, completion_flow=None, records=(rec(0),)):
     parts = {"source": Source(records), "request_flow": request_flow or Flow(),
-             "completion_flow": completion_flow or CompletionFlow(), "publisher": Publisher()}
-    return Server(parts["source"], parts["request_flow"], parts["completion_flow"], parts["publisher"],
+             "completion_flow": completion_flow or CompletionFlow()}
+    return Server(parts["source"], parts["request_flow"], parts["completion_flow"],
                   poll_timeout=0.01, completion_interval=0.01), parts
 
 
@@ -88,7 +80,7 @@ def test_runs_both_workers_until_stopped():
     assert server.wait(timeout=2) == 0
     assert parts["source"].commits == [0]
     assert parts["completion_flow"].handled == ["n1"]
-    assert parts["source"].closed and parts["publisher"].flushed  # 종료 시 정리
+    assert parts["source"].closed  # 종료 시 정리
 
 
 def test_request_worker_error_stops_server():

@@ -12,7 +12,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from .adapters.kafka import KafkaPublisher, KafkaRequestSource, consumer_config, producer_config
+from .adapters.kafka import KafkaRequestSource, consumer_config
 from .adapters.mysql import MySQLRepository
 from .adapters.mysql import connect as mysql_connect
 from .adapters.s3 import S3ObjectStore
@@ -30,18 +30,11 @@ def _confluent_consumer(config: dict) -> Any:
     return Consumer(config)
 
 
-def _confluent_producer(config: dict) -> Any:
-    from confluent_kafka import Producer
-
-    return Producer(config)
-
-
 def _repository(db_connect: Callable[[Settings], Any], settings: Settings) -> MySQLRepository:
-    return MySQLRepository(db_connect(settings), connect=lambda: db_connect(settings))
+    return MySQLRepository(db_connect(settings), settings.completion_topic, connect=lambda: db_connect(settings))
 
 
 def build_server(settings: Settings, *, consumer_factory: Callable[[dict], Any] = _confluent_consumer,
-                 producer_factory: Callable[[dict], Any] = _confluent_producer,
                  db_connect: Callable[[Settings], Any] = mysql_connect,
                  aws_client: Callable[..., Any] | None = None) -> Server:
     if aws_client is None:
@@ -49,20 +42,19 @@ def build_server(settings: Settings, *, consumer_factory: Callable[[dict], Any] 
 
         aws_client = boto3.Session(region_name=settings.aws_region).client
 
-    publisher = KafkaPublisher(producer_factory(producer_config(settings)), settings.completion_topic)
     store = S3ObjectStore(aws_client("s3"), settings.ai_bucket_name)
     invoker = SageMakerInvoker(aws_client("sagemaker-runtime", config=sagemaker_runtime_config()),
                                settings.endpoint_name,
                                invocation_timeout_seconds=settings.invocation_timeout_seconds,
                                request_ttl_seconds=settings.request_ttl_seconds)
 
-    request_flow = RequestFlow(store=store, invoker=invoker, publisher=publisher,
+    request_flow = RequestFlow(store=store, invoker=invoker,
                                repo=_repository(db_connect, settings),  # 워커마다 DB 연결 1개
                                input_prefix=settings.input_prefix, endpoint_name=settings.endpoint_name)
-    completion_flow = CompletionFlow(store=store, publisher=publisher, repo=_repository(db_connect, settings),
+    completion_flow = CompletionFlow(store=store, repo=_repository(db_connect, settings),
                                      response_deadline_seconds=settings.response_deadline_seconds)
     source = KafkaRequestSource(consumer_factory(consumer_config(settings)), settings.request_topic)
-    return Server(source, request_flow, completion_flow, publisher,
+    return Server(source, request_flow, completion_flow,
                   completion_interval=settings.completion_poll_seconds)
 
 

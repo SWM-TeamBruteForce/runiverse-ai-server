@@ -82,22 +82,22 @@ def _print_status(state: str, members: list[str] | None, rows) -> None:
 class ReportingFlow:
     """RequestFlow(Fake 연결)를 감싸 결과만 한 줄로 출력한다. 로그(JSON)는 숨긴다."""
 
-    def __init__(self, flow, invoker, publisher):
-        self.flow, self.invoker, self.publisher = flow, invoker, publisher
+    def __init__(self, flow, invoker):
+        self.flow, self.invoker = flow, invoker
 
     def handle(self, record) -> None:
-        calls, published = len(self.invoker.calls), len(self.publisher.messages)
+        calls, published = len(self.invoker.calls), len(self.flow.repo.outbox)
         with contextlib.redirect_stdout(io.StringIO()):
             self.flow.handle(record)
         if len(self.invoker.calls) > calls:
             row = self.flow.repo.get(self.invoker.calls[-1][1])
             result = f"정상 요청 → (Fake) 업로드·호출 · record_card_id={row.record_card_id}"
-        elif len(self.publisher.messages) > published:
-            msg = self.publisher.messages[-1]
-            result = (f"{msg['invoke']['error_code']} → (Fake) 실패 발행 · record_card_id={msg['record_card_id']}"
+        elif len(self.flow.repo.outbox) > published:
+            msg = self.flow.repo.outbox[-1]
+            result = (f"{msg['invoke']['error_code']} → (Fake) 실패 outbox · record_card_id={msg['record_card_id']}"
                       f" · 사유: {msg['invoke']['message']}")
         else:
-            result = "건너뜀 (같은 offset 재수신)"
+            result = "건너뜀 (같은 요청 재수신)"
         print(f"  📨 offset {record.offset} (파티션 {record.partition}): {result}")
 
 
@@ -146,12 +146,12 @@ def main(argv: list[str] | None = None) -> int:
             consumer.close()
         return 0
 
-    from fakes import FakeInvoker, FakeObjectStore, FakePublisher, FakeRepository
+    from fakes import FakeInvoker, FakeObjectStore, FakeRepository
     from runiverse_ai_server.request_flow import RequestFlow
     from runiverse_ai_server.workers import consume_requests
 
-    invoker, publisher = FakeInvoker(), FakePublisher()
-    flow = RequestFlow(store=FakeObjectStore(), invoker=invoker, publisher=publisher, repo=FakeRepository(),
+    invoker = FakeInvoker()
+    flow = RequestFlow(store=FakeObjectStore(), invoker=invoker, repo=FakeRepository(),
                        input_prefix="async/inputs/local", endpoint_name="fake-endpoint")
     consumer = Consumer(config)
     last_activity = [time.monotonic()]
@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"소비 시작 ({mode}, 그룹 참여 후 새 메시지 없으면 {args.idle:.0f}초 뒤 종료)", flush=True)
     try:
         handled = consume_requests(KafkaRequestSource(consumer, topic),
-                                   Touch(ReportingFlow(flow, invoker, publisher)),
+                                   Touch(ReportingFlow(flow, invoker)),
                                    should_stop=should_stop, commit=not args.no_commit)
     finally:
         consumer.close()  # 그룹에서 바로 빠진다 → 다음 실행이 곧바로 배정받음
